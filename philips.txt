@@ -1,0 +1,24 @@
+#define DEF_F5000KRCOLOR 						128
+#define DEF_F5000KGCOLOR     					115
+#define DEF_F5000KBCOLOR        				 	99
+
+#define DEF_F6500KRCOLOR 						128
+#define DEF_F6500KGCOLOR     					123
+#define DEF_F6500KBCOLOR        					122
+
+#define DEF_F7500KRCOLOR 						123
+#define DEF_F7500KGCOLOR     					123
+#define DEF_F7500KBCOLOR        					128
+
+#define DEF_F8200KRCOLOR 						117
+#define DEF_F8200KGCOLOR     					118
+#define DEF_F8200KBCOLOR        					128
+
+#define DEF_F9300KRCOLOR 						110
+#define DEF_F9300KGCOLOR     					114
+#define DEF_F9300KBCOLOR        					128
+
+#define DEF_F11500KRCOLOR 						102
+#define DEF_F11500KGCOLOR     					107
+#define DEF_F11500KBCOLOR        					128
+		

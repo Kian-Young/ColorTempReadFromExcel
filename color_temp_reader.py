@@ -1,0 +1,487 @@
+"""
+色温数据读取脚本
+功能：
+  1. 动态解析 输出格式参考.txt 的完整格式（宏名称、缩进、分隔符）
+  2. 从 Excel 自动识别所有色温模式（按色温数值如 5000/6500/7500/8200/9300/11500）
+  3. Excel 色温模式与参考格式宏名称自动匹配
+  4. 输出格式与参考文件逐字符一致，仅替换数值
+
+用法：将 Excel 文件和 输出格式参考.txt 放在脚本同目录，运行即可。
+"""
+
+import os
+import sys
+import re
+from datetime import datetime
+import openpyxl
+
+
+# ============================================================
+#  第一部分：色温数值 → 名称映射表（名称↔数值双向）
+# ============================================================
+
+# 色温常见名称 → 数值 (K)
+TEMP_NAME_TO_VALUE = {
+    "COOL":    9300,
+    "NORMAL":  7500,
+    "WARM":    6500,
+    "COLD":    9300,
+    "HOT":     5000,
+    "BLUISH":  9300,
+    "REDDISH": 5000,
+     # 也支持直接用数值字符串
+}
+
+# 反向：数值 → 标准名称
+TEMP_VALUE_TO_STD = {
+    5000:  "5000",
+    6500:  "6500",
+    7500:  "7500",
+    8200:  "8200",
+    9300:  "9300",
+    11500: "11500",
+}
+
+
+def normalize_temp_key(raw):
+    """
+    将任何色温标识统一转为标准温度数值字符串。
+    例如: "COOL" -> "9300", "9300K" -> "9300", "5000色温" -> "5000"
+    仅接受 4000-15000 范围内的色温数值，避免误识别年份/型号中的数字。
+    返回标准温度字符串(如"9300")，无法识别则返回None。
+    """
+    if raw is None:
+        return None
+    s = str(raw).strip().upper()
+
+    # 先尝试名称匹配 (COOL/NORMAL/WARM 等)
+    for name, value in TEMP_NAME_TO_VALUE.items():
+        if name.upper() in s:
+            return TEMP_VALUE_TO_STD.get(value, str(value))
+
+    # 再尝试提取数字，只接受合理色温范围 (4000-15000K)
+    num_match = re.search(r'(\d{4,5})', s)
+    if num_match:
+        num = int(num_match.group(1))
+        if 4000 <= num <= 15000:
+            return TEMP_VALUE_TO_STD.get(num, str(num))
+
+    return None
+
+
+# ============================================================
+#  第二部分：解析参考格式文件
+# ============================================================
+
+def parse_reference_file(ref_path):
+    """
+    解析 输出格式参考.txt，逐行保留格式。
+
+    返回:
+      lines: [{
+        "indent":       "#define 之前的空白",
+        "define_space": "#define 和宏名之间的空白",
+        "macro_name":   完整宏名称 (如 "Def9300k_RedColor"),
+        "macro_base":   去掉 _数字 后缀的基名,
+        "suffix":       后缀如 "_3" 或 "",
+        "separator":    宏名和数值之间的空白,
+        "ref_value":    参考数值,
+        "temp_key":     色温标识 (如 "9300", "6500"),
+        "channel_std":  通道标识 ("Red"/"Green"/"Blue"),
+      }]
+      group_count: 参考格式中的最大组号
+    """
+    if not os.path.exists(ref_path):
+        print(f"[ERROR] 未找到参考格式文件: {ref_path}")
+        sys.exit(1)
+
+    with open(ref_path, "r", encoding="utf-8") as f:
+        raw_lines = f.read().splitlines()
+
+    line_pattern = re.compile(
+        r'^(\s*)'           # indent
+        r'#define'          # #define
+        r'(\s+)'            # #define 后的空白
+        r'(\w+)'            # macro_name
+        r'(\s+)'            # separator
+        r'(-?\d+)'          # value
+        r'\s*$'
+    )
+
+    parsed_lines = []
+    for raw_line in raw_lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("//") or stripped.startswith("/*"):
+            continue
+
+        m = line_pattern.match(raw_line)
+        if not m:
+            continue
+
+        macro_name = m.group(3)
+        indent = m.group(1)
+        define_space = m.group(2)
+        separator = m.group(4)
+        ref_value = m.group(5)
+
+        # 拆解后缀 _数字
+        suffix_match = re.search(r'_(\d+)$', macro_name)
+        if suffix_match:
+            suffix = suffix_match.group(0)
+            macro_base = macro_name[:suffix_match.start()]
+        else:
+            suffix = ""
+            macro_base = macro_name
+
+        # 识别色温数值和通道
+        temp_key, channel_std = identify_from_macro(macro_base)
+
+        parsed_lines.append({
+            "indent":       indent,
+            "define_space": define_space,
+            "macro_name":   macro_name,
+            "macro_base":   macro_base,
+            "suffix":       suffix,
+            "separator":    separator,
+            "ref_value":    ref_value,
+            "temp_key":     temp_key,
+            "channel_std":  channel_std,
+        })
+
+    if not parsed_lines:
+        print("[ERROR] 参考文件中未找到有效的 #define 行")
+        sys.exit(1)
+
+    # 计算最大组号
+    max_group = 1
+    for pl in parsed_lines:
+        if pl["suffix"]:
+            num = int(pl["suffix"][1:])
+            if num > max_group:
+                max_group = num
+
+    return parsed_lines, max_group
+
+
+# ============================================================
+#  第三部分：从宏名称识别色温数值和通道
+# ============================================================
+
+# 通道关键词 → 标准通道名
+CHANNEL_KEYWORDS = [
+    (["RedColor", "REDCOLOR", "RCOLOR", "Rcolor", "Red", "RED", "R"], "Red"),
+    (["GreenColor", "GREENCOLOR", "GCOLOR", "Gcolor", "Green", "GREEN", "G"], "Green"),
+    (["BlueColor", "BLUECOLOR", "BCOLOR", "Bcolor", "Blue", "BLUE", "B"], "Blue"),
+]
+
+
+def identify_from_macro(macro_base):
+    """
+    从宏基名中提取 (temp_key, channel_std)。
+    支持多种命名风格：
+      "Def9300k_RedColor"   -> ("9300", "Red")
+      "DEF_F5000KRCOLOR"    -> ("5000", "Red")
+      "DefWarm_GreenColor"  -> ("6500", "Green")
+    """
+    temp_key = None
+    channel_std = None
+
+    # 按 _ 分段，同时也直接在整个基名中搜索（无下划线时有用）
+    parts = macro_base.split("_")
+
+    # 找通道：在各段中做子串匹配，优先长关键词
+    all_keywords = []
+    for keywords, std_name in CHANNEL_KEYWORDS:
+        for kw in keywords:
+            all_keywords.append((kw, std_name))
+    # 按长度降序，避免 "R" 误匹配到 "RCOLOR" 等
+    all_keywords.sort(key=lambda x: -len(x[0]))
+
+    for part in parts:
+        for kw, std_name in all_keywords:
+            if kw in part:
+                channel_std = std_name
+                break
+        if channel_std:
+            break
+
+    # 找色温（在各段及整体中匹配）
+    for part in parts:
+        tk = normalize_temp_key(part)
+        if tk:
+            temp_key = tk
+            break
+
+    if temp_key is None:
+        tk = normalize_temp_key(macro_base)
+        if tk:
+            temp_key = tk
+
+    return temp_key, channel_std
+
+
+# ============================================================
+#  第四部分：从 Excel 动态提取所有色温数据
+# ============================================================
+
+def extract_all_data(excel_path):
+    """
+    从 Excel 动态识别所有色温模式，提取数据。
+
+    识别策略：
+      找到含"色温"或"白平衡"的 sheet
+      扫描每行，如果某单元格包含色温标识(如"9300 冷色温")，
+        则切换到该模式
+      在模式下的数据行(前三列+第四列为数值)被收集
+
+    返回:
+      {
+        "9300":  [(r,g,b), ...],
+        "7500":  [(r,g,b), ...],
+        "6500":  [(r,g,b), ...],
+        ...  (动态增加)
+      }
+    """
+    wb = openpyxl.load_workbook(excel_path, data_only=True)
+    result = {}  # temp_key -> [(r,g,b), ...]
+
+    for sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+
+        # 查找含"色温"或"白平衡"关键词的 sheet
+        found = False
+        for row in ws.iter_rows(min_row=1, max_row=min(ws.max_row, 10), values_only=True):
+            for cell in row:
+                if cell and isinstance(cell, str) and ("色温" in cell or "白平衡" in cell):
+                    found = True
+                    break
+            if found:
+                break
+        if not found:
+            continue
+
+        current_temp_key = None
+
+        for row in ws.iter_rows(min_row=1, max_row=ws.max_row, values_only=True):
+            # ---- 检测模式切换 ----
+            mode_detected = False
+            for cell in row:
+                if cell is None:
+                    continue
+                cell_str = str(cell)
+
+                # 仅当单元格包含"色温"或"白平衡"时才检测色温模式
+                tk = None
+                if "色温" in cell_str or "白平衡" in cell_str:
+                    tk = normalize_temp_key(cell_str)
+
+                if tk:
+                    current_temp_key = tk
+                    if tk not in result:
+                        result[tk] = []
+                    mode_detected = True
+                    break
+
+            if mode_detected:
+                continue
+
+            if current_temp_key is None:
+                continue
+
+            # ---- 判断是否为数据行 ----
+            r_val = row[0] if len(row) > 0 else None
+            g_val = row[1] if len(row) > 1 else None
+            b_val = row[2] if len(row) > 2 else None
+
+            if (isinstance(r_val, (int, float)) and
+                isinstance(g_val, (int, float)) and
+                isinstance(b_val, (int, float))):
+                col4 = row[3] if len(row) > 3 else None
+                if isinstance(col4, (int, float)):
+                    result[current_temp_key].append((int(r_val), int(g_val), int(b_val)))
+
+        # 提取到数据就停止
+        if any(len(v) > 0 for v in result.values()):
+            break
+
+    wb.close()
+    return result
+
+
+# ============================================================
+#  第五部分：生成输出
+# ============================================================
+
+def build_output(rgb_data, parsed_lines, group_count):
+    """
+    按参考格式模板生成输出。
+
+    rgb_data:  {"9300": [(r,g,b),...], "6500": [...], ...}
+    parsed_lines: 参考格式每行的模板
+    group_count:  数据的实际组数
+    """
+    channel_to_col = {"Red": 0, "Green": 1, "Blue": 2}
+
+    # 按 temp_key 分组参考模板行: temp_key -> [line_templates]
+    ref_by_temp = {}
+    for pl in parsed_lines:
+        tk = pl["temp_key"]
+        if tk not in ref_by_temp:
+            ref_by_temp[tk] = []
+        ref_by_temp[tk].append(pl)
+
+    all_blocks = []
+
+    for g in range(group_count):
+        block_lines = []
+
+        # 按参考格式中的顺序遍历每个 temp_key
+        for tk in ref_by_temp:
+            templates = ref_by_temp[tk]
+
+            # 获取 Excel 中该色温的第 g 组数据
+            excel_rows = rgb_data.get(tk, [])
+            if g < len(excel_rows):
+                r_val, g_val, b_val = excel_rows[g]
+            else:
+                r_val = g_val = b_val = None
+
+            for tpl in templates:
+                # 宏名称
+                if group_count > 1:
+                    suffix = f"_{g + 1}"
+                else:
+                    suffix = ""
+                macro_name = tpl["macro_base"] + suffix
+
+                # 数值
+                ch = tpl["channel_std"]
+                col_idx = channel_to_col.get(ch)
+                if col_idx is not None and r_val is not None:
+                    value = [r_val, g_val, b_val][col_idx]
+                else:
+                    value = tpl["ref_value"]
+
+                block_lines.append(
+                    f"{tpl['indent']}#define{tpl['define_space']}"
+                    f"{macro_name}{tpl['separator']}{value}"
+                )
+
+        if block_lines:
+            all_blocks.append("\n".join(block_lines))
+
+    return "\n\n".join(all_blocks)
+
+
+# ============================================================
+#  第六部分：查找文件 & 主程序
+# ============================================================
+
+def find_excel_files(directory):
+    extensions = (".xlsx", ".xlsm", ".xls")
+    excel_files = []
+    for f in os.listdir(directory):
+        full_path = os.path.join(directory, f)
+        if os.path.isfile(full_path) and f.lower().endswith(extensions) and not f.startswith("~$"):
+            excel_files.append(full_path)
+    return sorted(excel_files)
+
+
+def main():
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    ref_path = os.path.join(script_dir, "输出格式参考.txt")
+
+    print(f"色温数据读取脚本")
+    print(f"工作目录: {script_dir}")
+    print(f"运行时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print()
+
+    # ---- 解析参考格式 ----
+    print(f"[1] 解析参考格式: {ref_path}")
+    parsed_lines, group_count = parse_reference_file(ref_path)
+
+    # 汇总参考格式中的色温
+    temp_keys_seen = []
+    for pl in parsed_lines:
+        if pl["temp_key"] not in temp_keys_seen:
+            temp_keys_seen.append(pl["temp_key"])
+
+    print(f"    色温模式: {temp_keys_seen}")
+    print(f"    参考组数: {group_count}")
+    for pl in parsed_lines:
+        print(f"    {pl['macro_name']:<40} temp={pl['temp_key']}, ch={pl['channel_std']}, group={pl['suffix'] or '无'}")
+    print()
+
+    # ---- 查找 Excel ----
+    excel_files = find_excel_files(script_dir)
+    if not excel_files:
+        print("[ERROR] 当前目录下未找到任何 Excel 文件 (.xlsx/.xls)")
+        sys.exit(1)
+
+    print(f"[2] 找到 {len(excel_files)} 个 Excel 文件:")
+    for f in excel_files:
+        print(f"    - {os.path.basename(f)}")
+    print()
+
+    # ---- 逐文件处理 ----
+    for filepath in excel_files:
+        filename = os.path.basename(filepath)
+        print(f"[3] 处理: {filename}")
+
+        try:
+            rgb_data = extract_all_data(filepath)
+
+            total = sum(len(v) for v in rgb_data.values())
+            if total == 0:
+                print(f"    [WARN] 未找到色温数据")
+                continue
+
+            # 打印数据概况
+            actual_groups = 0
+            for tk in sorted(rgb_data.keys(), key=lambda x: int(x) if x.isdigit() else 99999):
+                rows = rgb_data[tk]
+                if rows:
+                    print(f"    {tk}K: {len(rows)}组")
+                    for i, (r, g, b) in enumerate(rows):
+                        print(f"      第{i+1}组: R={r}, G={g}, B={b}")
+                    if len(rows) > actual_groups:
+                        actual_groups = len(rows)
+
+            if actual_groups < 1:
+                actual_groups = 1
+
+            print(f"    实际组数: {actual_groups}, 参考组数: {group_count}")
+
+            # 检查参考格式是否覆盖了 Excel 中的所有色温
+            ref_temps = set(pl["temp_key"] for pl in parsed_lines if pl["temp_key"])
+            excel_temps = set(rgb_data.keys())
+            missing_in_ref = excel_temps - ref_temps
+            if missing_in_ref:
+                print(f"    [WARN] Excel 中有但参考格式中没有的色温: {missing_in_ref}")
+                print(f"           请在 输出格式参考.txt 中添加对应的 #define 行")
+
+            # 生成输出
+            output_text = build_output(rgb_data, parsed_lines, actual_groups)
+
+            # 输出文件
+            base_name = os.path.splitext(filename)[0]
+            output_filename = f"{base_name}_色温数据.txt"
+            output_path = os.path.join(script_dir, output_filename)
+
+            with open(output_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(output_text)
+                f.write("\n")
+
+            print(f"    [OK] -> {output_filename}")
+            print()
+
+        except Exception as e:
+            print(f"    [FAIL] {e}")
+            import traceback
+            traceback.print_exc()
+
+    print("处理完成！")
+
+
+if __name__ == "__main__":
+    main()
