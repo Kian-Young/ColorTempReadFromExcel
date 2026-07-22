@@ -1,0 +1,23 @@
+﻿鑹叉俯鏁版嵁璇诲彇鑴氭湰
+宸ヤ綔鐩綍: e:\WORK\SoftWareStartUp\ColorTempReadFromExcel
+杩愯鏃堕棿: 2026-07-22 14:50:46
+
+[1] 瑙ｆ瀽鍙傝€冩牸寮? e:\WORK\SoftWareStartUp\ColorTempReadFromExcel\杈撳嚭鏍煎紡鍙傝€?txt
+    鑹叉俯妯″紡: ['9300', '7500', '6500']
+    鍙傝€冪粍鏁? 1
+    DefCool_RedColor                         temp=9300, ch=Red, group=鏃?
+    DefCool_GreenColor                       temp=9300, ch=Green, group=鏃?
+    DefCool_BlueColor                        temp=9300, ch=Blue, group=鏃?
+    DefNormal_RedColor                       temp=7500, ch=Red, group=鏃?
+    DefNormal_GreenColor                     temp=7500, ch=Green, group=鏃?
+    DefNormal_BlueColor                      temp=7500, ch=Blue, group=鏃?
+    DefWarm_RedColor                         temp=6500, ch=Red, group=鏃?
+    DefWarm_GreenColor                       temp=6500, ch=Green, group=鏃?
+    DefWarm_BlueColor                        temp=6500, ch=Blue, group=鏃?
+
+[2] 鎵惧埌 1 涓?Excel 鏂囦欢:
+    - 260722 dvt 14鍙颁腑1鍙?U24P10R  JRY 9800 QFP 2H1DP1TYPE C 涓绘澘&MV238QHM-N20 OC_ HSMB238-1UBN20 C0.1鐗堥檷鏈睆鏇存柊鐏潯鍜岃啘鐗囩粍閰?HDR400 4K 60HZ灞忚壊娓╂暟鎹?闂鐐?xlsx
+
+[3] 澶勭悊: 260722 dvt 14鍙颁腑1鍙?U24P10R  JRY 9800 QFP 2H1DP1TYPE C 涓绘澘&MV238QHM-N20 OC_ HSMB238-1UBN20 C0.1鐗堥檷鏈睆鏇存柊鐏潯鍜岃啘鐗囩粍閰?HDR400 4K 60HZ灞忚壊娓╂暟鎹?闂鐐?xlsx
+    [WARN] 鏈壘鍒拌壊娓╂暟鎹?
+澶勭悊瀹屾垚锛?

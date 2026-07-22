@@ -1,9 +1,18 @@
-	    #define DefCool_RedColor			103
-	    #define DefCool_GreenColor   		110
-	    #define DefCool_BlueColor   		128
-	    #define DefNormal_RedColor   		118
-	    #define DefNormal_GreenColor		120
-	    #define DefNormal_BlueColor  		128
-	    #define DefWarm_RedColor			126
-	    #define DefWarm_GreenColor			127
-	    #define DefWarm_BlueColor			126	
+#define DEF_RED_COLOR_6500K     	(115)
+#define DEF_GREEN_COLOR_6500K   	(108)
+#define DEF_BLUE_COLOR_6500K    	(105)
+#define DEF_BRI_COLOR_6500K     		(DEF_BRIGHTNESS)
+#define DEF_CON_COLOR_6500K    		(DEF_CONTRAST)
+
+#define DEF_RED_COLOR_7500K     	(112)
+#define DEF_GREEN_COLOR_7500K   	(109)
+#define DEF_BLUE_COLOR_7500K    	(109)
+#define DEF_BRI_COLOR_7500K     	(DEF_BRIGHTNESS)
+#define DEF_CON_COLOR_7500K    		(DEF_CONTRAST)
+
+#define DEF_RED_COLOR_9300K     	(106)
+#define DEF_GREEN_COLOR_9300K   	(106)
+#define DEF_BLUE_COLOR_9300K    	(116)
+#define DEF_BRI_COLOR_9300K     		(DEF_BRIGHTNESS)
+#define DEF_CON_COLOR_9300K     	(DEF_CONTRAST)
+

@@ -79,13 +79,15 @@ def parse_reference_file(ref_path):
 
     返回:
       lines: [{
+        "type":         "define" | "blank",
         "indent":       "#define 之前的空白",
         "define_space": "#define 和宏名之间的空白",
         "macro_name":   完整宏名称 (如 "Def9300k_RedColor"),
         "macro_base":   去掉 _数字 后缀的基名,
         "suffix":       后缀如 "_3" 或 "",
         "separator":    宏名和数值之间的空白,
-        "ref_value":    参考数值,
+        "ref_value":    参考数值原文 (如 "115" 或 "(115)" 或 "(DEF_BRIGHTNESS)"),
+        "value_paren":  数值是否用括号包裹,
         "temp_key":     色温标识 (如 "9300", "6500"),
         "channel_std":  通道标识 ("Red"/"Green"/"Blue"),
       }]
@@ -98,20 +100,26 @@ def parse_reference_file(ref_path):
     with open(ref_path, "r", encoding="utf-8") as f:
         raw_lines = f.read().splitlines()
 
+    # 支持: 115 / (115) / (DEF_BRIGHTNESS) 等
     line_pattern = re.compile(
         r'^(\s*)'           # indent
         r'#define'          # #define
         r'(\s+)'            # #define 后的空白
         r'(\w+)'            # macro_name
         r'(\s+)'            # separator
-        r'(-?\d+)'          # value
+        r'(.+?)'            # value (数字、带括号数字、宏表达式)
         r'\s*$'
     )
 
     parsed_lines = []
     for raw_line in raw_lines:
         stripped = raw_line.strip()
-        if not stripped or stripped.startswith("//") or stripped.startswith("/*"):
+        if not stripped:
+            # 保留空行，维持参考文件块间距
+            if parsed_lines and parsed_lines[-1].get("type") != "blank":
+                parsed_lines.append({"type": "blank"})
+            continue
+        if stripped.startswith("//") or stripped.startswith("/*"):
             continue
 
         m = line_pattern.match(raw_line)
@@ -122,9 +130,10 @@ def parse_reference_file(ref_path):
         indent = m.group(1)
         define_space = m.group(2)
         separator = m.group(4)
-        ref_value = m.group(5)
+        ref_value = m.group(5).strip()
+        value_paren = ref_value.startswith("(") and ref_value.endswith(")")
 
-        # 拆解后缀 _数字
+        # 拆解后缀 _数字（仅纯数字后缀，避免吃掉 _6500K）
         suffix_match = re.search(r'_(\d+)$', macro_name)
         if suffix_match:
             suffix = suffix_match.group(0)
@@ -137,6 +146,7 @@ def parse_reference_file(ref_path):
         temp_key, channel_std = identify_from_macro(macro_base)
 
         parsed_lines.append({
+            "type":         "define",
             "indent":       indent,
             "define_space": define_space,
             "macro_name":   macro_name,
@@ -144,18 +154,20 @@ def parse_reference_file(ref_path):
             "suffix":       suffix,
             "separator":    separator,
             "ref_value":    ref_value,
+            "value_paren":  value_paren,
             "temp_key":     temp_key,
             "channel_std":  channel_std,
         })
 
-    if not parsed_lines:
+    define_count = sum(1 for p in parsed_lines if p.get("type") == "define")
+    if define_count == 0:
         print("[ERROR] 参考文件中未找到有效的 #define 行")
         sys.exit(1)
 
     # 计算最大组号
     max_group = 1
     for pl in parsed_lines:
-        if pl["suffix"]:
+        if pl.get("type") == "define" and pl["suffix"]:
             num = int(pl["suffix"][1:])
             if num > max_group:
                 max_group = num
@@ -182,6 +194,7 @@ def identify_from_macro(macro_base):
       "Def9300k_RedColor"   -> ("9300", "Red")
       "DEF_F5000KRCOLOR"    -> ("5000", "Red")
       "DefWarm_GreenColor"  -> ("6500", "Green")
+      "DEF_RED_COLOR_6500K" -> ("6500", "Red")
     """
     temp_key = None
     channel_std = None
@@ -199,7 +212,12 @@ def identify_from_macro(macro_base):
 
     for part in parts:
         for kw, std_name in all_keywords:
-            if kw in part:
+            # 单字母关键词必须整段精确匹配，避免 "R" 误匹配 "COLOR"
+            if len(kw) == 1:
+                if part.upper() == kw.upper():
+                    channel_std = std_name
+                    break
+            elif kw in part:
                 channel_std = std_name
                 break
         if channel_std:
@@ -224,15 +242,138 @@ def identify_from_macro(macro_base):
 #  第四部分：从 Excel 动态提取所有色温数据
 # ============================================================
 
+def _is_rgb_header(cell_str):
+    """表头是否表示 R/G/B 数值列（排除 x/y/Y 色度列）。"""
+    s = cell_str.upper().replace(" ", "")
+    if "X/Y/Y" in s or "X/Y" in s:
+        return False
+    return ("R/G/B" in s) or ("RGB" in s) or ("RＧＢ" in s)
+
+
+def _sheet_has_temp_keyword(ws, sheet_name):
+    """sheet 名或前 10 行单元格是否含色温/白平衡。"""
+    if "色温" in sheet_name or "白平衡" in sheet_name:
+        return True, [{"row": 0, "col": 0, "text": f"[sheet_name]{sheet_name}"}]
+    hits = []
+    for row_idx, row in enumerate(ws.iter_rows(min_row=1, max_row=min(ws.max_row or 1, 10), values_only=True), 1):
+        for col_idx, cell in enumerate(row, 1):
+            if cell and isinstance(cell, str) and ("色温" in cell or "白平衡" in cell):
+                hits.append({"row": row_idx, "col": col_idx, "text": str(cell)[:120]})
+    return bool(hits), hits
+
+
+def _extract_horizontal_layout(ws):
+    """
+    横向表头布局：
+      第1行: 9300R/G/B值 | 9300色温x/y/Y | 7500色温R/G/B值 | ...
+      第2行: R G B | x y Y | R G B | ...
+      数据行/平均值行: 对应列填入 RGB
+    返回 temp_key -> [(r,g,b), ...]；无法识别则返回 {}。
+    """
+    max_scan = min(ws.max_row or 1, 5)
+    rgb_cols = []  # [(temp_key, r_col0, g_col0, b_col0)]  0-based
+
+    for row in ws.iter_rows(min_row=1, max_row=max_scan, values_only=True):
+        for col_idx, cell in enumerate(row):
+            if cell is None or not isinstance(cell, str):
+                continue
+            cell_str = str(cell)
+            if not _is_rgb_header(cell_str):
+                continue
+            tk = normalize_temp_key(cell_str)
+            if not tk:
+                continue
+            # 合并单元格：表头在起始列，R/G/B 占其后三列
+            rgb_cols.append((tk, col_idx, col_idx + 1, col_idx + 2))
+        if rgb_cols:
+            break
+
+    if not rgb_cols:
+        return {}, []
+
+    result = {tk: [] for tk, *_ in rgb_cols}
+    avg_rows = []
+    normal_rows = []
+
+    for row_idx, row in enumerate(ws.iter_rows(min_row=1, max_row=ws.max_row, values_only=True), 1):
+        label = row[0] if row else None
+        is_avg = isinstance(label, str) and ("平均" in label or "均值" in label)
+        triples = {}
+        ok = True
+        for tk, r_i, g_i, b_i in rgb_cols:
+            r_val = row[r_i] if r_i < len(row) else None
+            g_val = row[g_i] if g_i < len(row) else None
+            b_val = row[b_i] if b_i < len(row) else None
+            if not (isinstance(r_val, (int, float)) and
+                    isinstance(g_val, (int, float)) and
+                    isinstance(b_val, (int, float))):
+                ok = False
+                break
+            triples[tk] = (int(r_val), int(g_val), int(b_val))
+        if not ok or not triples:
+            continue
+        (avg_rows if is_avg else normal_rows).append((row_idx, triples))
+
+    # 优先用平均值行；没有则用各机台数据行
+    chosen = avg_rows if avg_rows else normal_rows
+    for _, triples in chosen:
+        for tk, rgb in triples.items():
+            result[tk].append(rgb)
+
+    return result, [{"tk": tk, "cols": [r + 1, g + 1, b + 1]} for tk, r, g, b in rgb_cols]
+
+
+def _extract_vertical_layout(ws):
+    """
+    纵向模式块布局（旧格式）：
+      某行含"9300 冷色温"等切换模式，随后前三列为 R/G/B 的数据行。
+    """
+    result = {}
+    current_temp_key = None
+
+    for row in ws.iter_rows(min_row=1, max_row=ws.max_row, values_only=True):
+        mode_detected = False
+        for cell in row:
+            if cell is None:
+                continue
+            cell_str = str(cell)
+            tk = None
+            # 表头/模式行：含色温关键词，或本身就是色温标识
+            if "色温" in cell_str or "白平衡" in cell_str:
+                tk = normalize_temp_key(cell_str)
+            elif normalize_temp_key(cell_str) and not isinstance(cell, (int, float)):
+                # 允许 "9300R/G/B值" 这类不含"色温"字样的表头
+                if _is_rgb_header(cell_str) or re.search(r'\d{4}', cell_str):
+                    tk = normalize_temp_key(cell_str)
+            if tk:
+                current_temp_key = tk
+                if tk not in result:
+                    result[tk] = []
+                mode_detected = True
+                break
+        if mode_detected or current_temp_key is None:
+            continue
+
+        r_val = row[0] if len(row) > 0 else None
+        g_val = row[1] if len(row) > 1 else None
+        b_val = row[2] if len(row) > 2 else None
+        if not (isinstance(r_val, (int, float)) and
+                isinstance(g_val, (int, float)) and
+                isinstance(b_val, (int, float))):
+            continue
+        # 第4列若存在且非数字，仍接受（平均值行左侧可能是标签已不在col0）
+        result[current_temp_key].append((int(r_val), int(g_val), int(b_val)))
+
+    return result
+
+
 def extract_all_data(excel_path):
     """
     从 Excel 动态识别所有色温模式，提取数据。
 
-    识别策略：
-      找到含"色温"或"白平衡"的 sheet
-      扫描每行，如果某单元格包含色温标识(如"9300 冷色温")，
-        则切换到该模式
-      在模式下的数据行(前三列+第四列为数值)被收集
+    支持两种布局：
+      1) 横向表头：各色温 R/G/B 分列（如"白平衡数据"表）
+      2) 纵向模式块：先出现色温标题行，再跟 R/G/B 数据行
 
     返回:
       {
@@ -243,65 +384,32 @@ def extract_all_data(excel_path):
       }
     """
     wb = openpyxl.load_workbook(excel_path, data_only=True)
-    result = {}  # temp_key -> [(r,g,b), ...]
+    result = {}
 
-    for sheet_name in wb.sheetnames:
+    # 优先处理 sheet 名含「白平衡/色温」的表，避免「问题点」等误匹配
+    def _sheet_priority(name):
+        if "白平衡" in name or "色温" in name:
+            return 0
+        return 1
+
+    ordered_sheets = sorted(wb.sheetnames, key=_sheet_priority)
+
+    for sheet_name in ordered_sheets:
         ws = wb[sheet_name]
-
-        # 查找含"色温"或"白平衡"关键词的 sheet
-        found = False
-        for row in ws.iter_rows(min_row=1, max_row=min(ws.max_row, 10), values_only=True):
-            for cell in row:
-                if cell and isinstance(cell, str) and ("色温" in cell or "白平衡" in cell):
-                    found = True
-                    break
-            if found:
-                break
+        found, _ = _sheet_has_temp_keyword(ws, sheet_name)
         if not found:
             continue
 
-        current_temp_key = None
+        # 先尝试横向布局
+        horiz, _ = _extract_horizontal_layout(ws)
+        if any(len(v) > 0 for v in horiz.values()):
+            result = horiz
+            break
 
-        for row in ws.iter_rows(min_row=1, max_row=ws.max_row, values_only=True):
-            # ---- 检测模式切换 ----
-            mode_detected = False
-            for cell in row:
-                if cell is None:
-                    continue
-                cell_str = str(cell)
-
-                # 仅当单元格包含"色温"或"白平衡"时才检测色温模式
-                tk = None
-                if "色温" in cell_str or "白平衡" in cell_str:
-                    tk = normalize_temp_key(cell_str)
-
-                if tk:
-                    current_temp_key = tk
-                    if tk not in result:
-                        result[tk] = []
-                    mode_detected = True
-                    break
-
-            if mode_detected:
-                continue
-
-            if current_temp_key is None:
-                continue
-
-            # ---- 判断是否为数据行 ----
-            r_val = row[0] if len(row) > 0 else None
-            g_val = row[1] if len(row) > 1 else None
-            b_val = row[2] if len(row) > 2 else None
-
-            if (isinstance(r_val, (int, float)) and
-                isinstance(g_val, (int, float)) and
-                isinstance(b_val, (int, float))):
-                col4 = row[3] if len(row) > 3 else None
-                if isinstance(col4, (int, float)):
-                    result[current_temp_key].append((int(r_val), int(g_val), int(b_val)))
-
-        # 提取到数据就停止
-        if any(len(v) > 0 for v in result.values()):
+        # 再回退纵向布局
+        vert = _extract_vertical_layout(ws)
+        if any(len(v) > 0 for v in vert.values()):
+            result = vert
             break
 
     wb.close()
@@ -322,50 +430,59 @@ def build_output(rgb_data, parsed_lines, group_count):
     """
     channel_to_col = {"Red": 0, "Green": 1, "Blue": 2}
 
-    # 按 temp_key 分组参考模板行: temp_key -> [line_templates]
-    ref_by_temp = {}
-    for pl in parsed_lines:
-        tk = pl["temp_key"]
-        if tk not in ref_by_temp:
-            ref_by_temp[tk] = []
-        ref_by_temp[tk].append(pl)
+    def format_value(tpl, numeric_value):
+        if tpl.get("value_paren"):
+            return f"({numeric_value})"
+        return str(numeric_value)
+
+    def is_numeric_ref(ref_value):
+        """参考值是否为可替换的数字（含可选括号）。"""
+        s = str(ref_value).strip()
+        if s.startswith("(") and s.endswith(")"):
+            s = s[1:-1].strip()
+        return bool(re.fullmatch(r'-?\d+', s))
+
+    # 参考是否使用 _1/_2 组后缀（旧格式）；新格式色温写在宏名中则不追加后缀
+    ref_uses_group_suffix = any(
+        pl.get("type") == "define" and pl.get("suffix") for pl in parsed_lines
+    )
 
     all_blocks = []
 
     for g in range(group_count):
         block_lines = []
 
-        # 按参考格式中的顺序遍历每个 temp_key
-        for tk in ref_by_temp:
-            templates = ref_by_temp[tk]
+        for tpl in parsed_lines:
+            if tpl.get("type") == "blank":
+                if block_lines and block_lines[-1] != "":
+                    block_lines.append("")
+                continue
 
-            # 获取 Excel 中该色温的第 g 组数据
-            excel_rows = rgb_data.get(tk, [])
-            if g < len(excel_rows):
-                r_val, g_val, b_val = excel_rows[g]
+            if group_count > 1 and (ref_uses_group_suffix or not tpl.get("temp_key")):
+                macro_name = tpl["macro_base"] + f"_{g + 1}"
+            elif group_count > 1 and ref_uses_group_suffix is False and not re.search(r'\d{4,5}', tpl["macro_base"]):
+                # 旧 Cool/Normal/Warm 命名、无数字后缀时追加组号
+                macro_name = tpl["macro_base"] + f"_{g + 1}"
             else:
-                r_val = g_val = b_val = None
+                macro_name = tpl["macro_base"]
 
-            for tpl in templates:
-                # 宏名称
-                if group_count > 1:
-                    suffix = f"_{g + 1}"
-                else:
-                    suffix = ""
-                macro_name = tpl["macro_base"] + suffix
+            ch = tpl["channel_std"]
+            col_idx = channel_to_col.get(ch) if ch else None
+            tk = tpl["temp_key"]
+            excel_rows = rgb_data.get(tk, []) if tk else []
+            if (col_idx is not None and g < len(excel_rows) and is_numeric_ref(tpl["ref_value"])):
+                r_val, g_val, b_val = excel_rows[g]
+                value = format_value(tpl, [r_val, g_val, b_val][col_idx])
+            else:
+                value = tpl["ref_value"]
 
-                # 数值
-                ch = tpl["channel_std"]
-                col_idx = channel_to_col.get(ch)
-                if col_idx is not None and r_val is not None:
-                    value = [r_val, g_val, b_val][col_idx]
-                else:
-                    value = tpl["ref_value"]
+            block_lines.append(
+                f"{tpl['indent']}#define{tpl['define_space']}"
+                f"{macro_name}{tpl['separator']}{value}"
+            )
 
-                block_lines.append(
-                    f"{tpl['indent']}#define{tpl['define_space']}"
-                    f"{macro_name}{tpl['separator']}{value}"
-                )
+        while block_lines and block_lines[-1] == "":
+            block_lines.pop()
 
         if block_lines:
             all_blocks.append("\n".join(block_lines))
@@ -403,12 +520,16 @@ def main():
     # 汇总参考格式中的色温
     temp_keys_seen = []
     for pl in parsed_lines:
+        if pl.get("type") != "define":
+            continue
         if pl["temp_key"] not in temp_keys_seen:
             temp_keys_seen.append(pl["temp_key"])
 
     print(f"    色温模式: {temp_keys_seen}")
     print(f"    参考组数: {group_count}")
     for pl in parsed_lines:
+        if pl.get("type") != "define":
+            continue
         print(f"    {pl['macro_name']:<40} temp={pl['temp_key']}, ch={pl['channel_std']}, group={pl['suffix'] or '无'}")
     print()
 
@@ -453,7 +574,10 @@ def main():
             print(f"    实际组数: {actual_groups}, 参考组数: {group_count}")
 
             # 检查参考格式是否覆盖了 Excel 中的所有色温
-            ref_temps = set(pl["temp_key"] for pl in parsed_lines if pl["temp_key"])
+            ref_temps = set(
+                pl["temp_key"] for pl in parsed_lines
+                if pl.get("type") == "define" and pl.get("temp_key")
+            )
             excel_temps = set(rgb_data.keys())
             missing_in_ref = excel_temps - ref_temps
             if missing_in_ref:
